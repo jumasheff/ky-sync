@@ -1,0 +1,124 @@
+name: Kyrgyz sync
+
+# Every morning, translates what Omarchy and omarchy.org changed in English
+# into Kyrgyz with Codex, pushes the result to the forks as ky-sync/desktop and
+# ky-sync/site, and reports in the "Kyrgyz sync" issue. Nothing reaches the
+# upstream pull requests from here; each branch is reviewed by hand first.
+#
+# Secrets: OPENAI_API_KEY for Codex, and KY_SYNC_PUSH_TOKEN, a fine-grained
+# token with Contents read and write on jumasheff/omarchy and
+# jumasheff/omarchy-site only.
+
+on:
+  schedule:
+    # 06:00 in Bishkek.
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'desktop, site, or both separated by a space'
+        default: 'desktop site'
+      dry_run:
+        description: 'Only report what is pending'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ky-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PROJECTS: ${{ github.workspace }}/projects
+      KY_SYNC_STATE: ${{ github.workspace }}/state
+      KY_SYNC_OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ky-sync
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install Codex
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          # Ubuntu's AppArmor blocks the user namespaces Codex's sandbox uses.
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          npm install --global @openai/codex@0.172.0
+          printenv OPENAI_API_KEY | codex login --with-api-key
+
+      - name: Clone upstream with the Kyrgyz branches
+        run: |
+          mkdir -p "$PROJECTS" "$KY_SYNC_OUT"
+          git config --global user.name 'Kyrgyz sync'
+          git config --global user.email 'ky-sync@users.noreply.github.com'
+          for repo in omarchy omarchy-site; do
+            git clone --quiet --filter=blob:none "https://github.com/omacom/$repo" "$PROJECTS/$repo"
+            git -C "$PROJECTS/$repo" fetch --quiet "https://github.com/jumasheff/$repo" add-kyrgyz:add-kyrgyz
+          done
+          (cd "$PROJECTS/omarchy-site" && npm ci --no-audit --no-fund --silent)
+
+      - name: Translate
+        id: sync
+        run: |
+          args=(${{ inputs.targets || 'desktop site' }})
+          [[ '${{ inputs.dry_run }}' == 'true' ]] && args+=(--dry-run)
+          ky-sync/ky-sync "${args[@]}"
+
+      - name: Push the branches to the forks
+        if: ${{ !cancelled() }}
+        env:
+          TOKEN: ${{ secrets.KY_SYNC_PUSH_TOKEN }}
+        run: |
+          [[ -s $KY_SYNC_OUT/branches.txt ]] || exit 0
+          while read -r git_dir branch commit; do
+            repo=$(basename "$(dirname "$git_dir")")
+            git --git-dir="$git_dir" push --quiet --force \
+              "https://x-access-token:$TOKEN@github.com/jumasheff/$repo" "$commit:refs/heads/$branch"
+            echo "- [$repo $branch](https://github.com/jumasheff/$repo/commit/$commit)" >>"$KY_SYNC_OUT/links.md"
+          done <"$KY_SYNC_OUT/branches.txt"
+
+      - name: Report in the issue
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.sync.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          body=$KY_SYNC_OUT/comment.md
+          : >"$body"
+          [[ -f $KY_SYNC_OUT/summary.md ]] && cat "$KY_SYNC_OUT/summary.md" >>"$body"
+          [[ -f $KY_SYNC_OUT/links.md ]] && { echo; echo 'To review:'; cat "$KY_SYNC_OUT/links.md"; } >>"$body"
+          if [[ $OUTCOME != "success" ]]; then
+            printf '\nThe run did not finish cleanly: %s\n' "$RUN_URL" >>"$body"
+          fi
+          if [[ ! -s $body ]]; then
+            echo "Nothing pending, nothing to report."
+            exit 0
+          fi
+          echo "Run: $RUN_URL" >>"$body"
+          issue=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "Kyrgyz sync"' --json number --jq '.[0].number')
+          if [[ -z $issue ]]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title 'Kyrgyz sync' --body-file "$body"
+          else
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$body"
+          fi
+
+      - name: Keep the run's prompts, reports and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ky-sync-${{ github.run_id }}
+          path: ${{ github.workspace }}/state
+          retention-days: 14
+          if-no-files-found: ignore

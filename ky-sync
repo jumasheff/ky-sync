@@ -1,0 +1,277 @@
+#!/bin/bash
+# Daily Kyrgyz sync: finds what Omarchy and omarchy.org changed in English
+# since Kyrgyz was last translated, has Codex translate it, and leaves the
+# result on a branch (ky-sync/desktop, ky-sync/site). Nothing reaches a pull
+# request here: each branch is reviewed by hand first.
+#
+# It runs daily in GitHub Actions (.github/workflows/ky-sync.yml), which pushes
+# the branches to the forks and reports in an issue, and the same way on a
+# laptop, where it leaves the branches local and sends a desktop notification.
+#
+# Until Kyrgyz is merged upstream, the work happens on upstream's tip with the
+# open Kyrgyz PR branch merged in, so the translations stay current with what
+# the PR will land on.
+#
+# Usage: ky-sync [--dry-run] [desktop|site]...   (default: both)
+
+set -uo pipefail
+
+# Prompts live beside this script; logs, runs and worktrees under KY_SYNC_STATE.
+# PROJECTS holds the omarchy and omarchy-site clones, each with the upstream as
+# origin and a local add-kyrgyz branch. KY_SYNC_OUT, when set, receives
+# summary.md and branches.txt (clone, branch, commit) for whoever pushes.
+KY_SYNC=$(dirname "$(realpath "$0")")
+KY_SYNC_STATE=${KY_SYNC_STATE:-$HOME/.local/share/ky-sync}
+KY_SYNC_OUT=${KY_SYNC_OUT:-}
+PROJECTS=${PROJECTS:-$HOME/Projects}
+NEWS_PER_RUN=${NEWS_PER_RUN:-6}
+DRY_RUN=0
+targets=()
+
+for arg in "$@"; do
+  case $arg in
+    --dry-run) DRY_RUN=1 ;;
+    desktop | site) targets+=("$arg") ;;
+    *) echo "usage: ky-sync [--dry-run] [desktop|site]..." >&2; exit 2 ;;
+  esac
+done
+(( ${#targets[@]} )) || targets=(desktop site)
+
+mkdir -p "$KY_SYNC_STATE/logs" "$KY_SYNC_STATE/runs"
+exec 9>"$KY_SYNC_STATE/.lock"
+if ! flock -n 9; then
+  echo "another ky-sync run is in progress" >&2
+  exit 0
+fi
+
+stamp=$(date +%F-%H%M)
+log=$KY_SYNC_STATE/logs/$stamp.log
+exec > >(tee -a "$log") 2>&1
+summary=()
+failed=0
+
+say() { printf '%s %s\n' "$(date +%T)" "$*"; }
+
+notify() {
+  if command -v omarchy-notification-send >/dev/null; then
+    omarchy-notification-send -g "󰗊" "$1" "$2" >/dev/null 2>&1
+  fi
+}
+
+# A detached worktree of $repo at $ref, reset to exactly that commit.
+fresh_worktree() {
+  local repo=$1 dir=$2 ref=$3
+  if [[ -e $dir/.git ]]; then
+    git -C "$dir" merge --abort >/dev/null 2>&1
+    git -C "$dir" checkout -q -f --detach "$ref" && git -C "$dir" reset -q --hard && git -C "$dir" clean -fdq
+  else
+    git -C "$repo" worktree add -q --detach "$dir" "$ref"
+  fi
+}
+
+# Merges the open PR branch into upstream's tip. Conflicts in the desktop's
+# translation manifest are resolved by taking upstream's and putting the PR's
+# Kyrgyz section back; any other conflict stops the run for a hand rebase.
+merge_pr_branch() {
+  local branch=$1 manifest=default/i18n/translation-manifest.json conflicts
+  if git -c commit.gpgsign=false merge -q --no-edit --no-ff "$branch" >/dev/null 2>&1; then
+    return 0
+  fi
+  conflicts=$(git diff --name-only --diff-filter=U)
+  if [[ $conflicts == "$manifest" ]]; then
+    python3 - "$branch" "$manifest" <<'PY' || return 1
+import json, subprocess, sys
+branch, path = sys.argv[1:]
+ours = json.loads(subprocess.check_output(["git", "show", f":2:{path}"]))
+theirs = json.loads(subprocess.check_output(["git", "show", f"{branch}:{path}"]))
+ours["ky"] = theirs["ky"]
+with open(path, "w", encoding="utf-8") as out:
+    out.write(json.dumps(ours, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+PY
+    git add "$manifest" && git -c commit.gpgsign=false commit -q --no-edit && return 0
+  fi
+  say "merge of $branch into upstream conflicts in: $(echo $conflicts)"
+  git merge --abort >/dev/null 2>&1
+  return 1
+}
+
+run_codex() {
+  local dir=$1 prompt=$2 report=$3
+  (
+    cd "$dir" &&
+      codex exec -c sandbox_mode='"workspace-write"' -c approval_policy='"never"' \
+        -c 'sandbox_workspace_write.writable_roots=["/tmp"]' \
+        -o "$report" - <"$prompt"
+  ) >"$report.log" 2>&1
+  local status=$?
+  # The log holds whatever Codex read, catalogs included, so only a failed
+  # run's last lines say whether it ran out.
+  if (( status != 0 )) && tail -n 20 "$report.log" | grep -qiE 'out of credits|usage limit|rate limit'; then
+    say "codex hit its usage limit"
+    return 3
+  fi
+  return $status
+}
+
+# Commits the worktree's Kyrgyz changes onto a local branch in the repo.
+commit_branch() {
+  local branch=$1 message=$2
+  shift 2
+  git add -A -- "$@"
+  git -c commit.gpgsign=false commit -q -m "$message" || return 1
+  git branch -f "$branch" HEAD
+  say "committed $(git rev-parse --short HEAD) on $branch"
+  if [[ -n $KY_SYNC_OUT ]]; then
+    printf '%s %s %s\n' "$(git rev-parse --path-format=absolute --git-common-dir)" "$branch" "$(git rev-parse HEAD)" >>"$KY_SYNC_OUT/branches.txt"
+  fi
+}
+
+# Every changed path must be one of the allowed prefixes.
+only_paths() {
+  local path prefix ok
+  while IFS= read -r path; do
+    ok=0
+    for prefix in "$@"; do
+      [[ $path == "$prefix"* ]] && ok=1
+    done
+    if (( ! ok )); then
+      say "codex changed a file outside Kyrgyz: $path"
+      return 1
+    fi
+  done < <(git status --porcelain --untracked-files=all | cut -c4-)
+}
+
+sync_desktop() {
+  local repo=$PROJECTS/omarchy dir=$KY_SYNC_STATE/worktrees/omarchy run=$KY_SYNC_STATE/runs/$stamp-desktop
+  local upstream=origin/quattro pending count
+  say "desktop: fetching omacom/omarchy"
+  git -C "$repo" fetch -q origin quattro || { summary+=("Omarchy: fetch failed"); return 1; }
+  fresh_worktree "$repo" "$dir" "$upstream" || { summary+=("Omarchy: worktree failed"); return 1; }
+  cd "$dir" || return 1
+
+  if git show "$upstream:default/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
+    say "desktop: Kyrgyz is upstream"
+  elif ! merge_pr_branch add-kyrgyz; then
+    summary+=("Omarchy: add-kyrgyz needs a hand rebase onto quattro")
+    return 1
+  fi
+
+  mkdir -p "$run"
+  pending=$(python3 scripts/i18n-sync.py pending --locale ky) || { summary+=("Omarchy: pending failed"); return 1; }
+  printf '%s\n' "$pending" >"$run/pending.json"
+  count=$(jq '.jobs.ky.count // 0' <<<"$pending")
+  say "desktop: $count Kyrgyz units pending"
+  if (( count == 0 )); then
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    summary+=("Omarchy: $count units pending (dry run)")
+    return 0
+  fi
+
+  {
+    cat "$KY_SYNC/prompts/desktop.md" "$KY_SYNC/prompts/style.md"
+    printf '\nUnits:\n```json\n'
+    jq '.jobs.ky | {pending, prune}' <<<"$pending"
+    printf '```\n'
+  } >"$run/prompt.md"
+  run_codex "$dir" "$run/prompt.md" "$run/report.md"
+  case $? in
+    0) ;;
+    3) summary+=("Omarchy: Codex is out of credits, $count units still pending"); return 1 ;;
+    *) summary+=("Omarchy: Codex failed, see $run/report.md.log"); return 1 ;;
+  esac
+  only_paths default/i18n/ky/ manual/ky/ || { summary+=("Omarchy: Codex edited outside Kyrgyz, nothing committed"); return 1; }
+
+  # Record what Codex produced: every pending unit now present, every pruned
+  # unit now gone.
+  python3 - "$run/pending.json" "$run/done.json" <<'PY' || { summary+=("Omarchy: could not record the translations"); return 1; }
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("sync", "scripts/i18n-sync.py")
+sync = importlib.util.module_from_spec(spec); spec.loader.exec_module(sync)
+job = json.loads(Path(sys.argv[1]).read_text())["jobs"]["ky"]
+present = sync.translated_units(Path("."), "ky")
+done = [u for u in job["pending"] if present.get(u)] + [u for u in job["prune"] if u not in present]
+Path(sys.argv[2]).write_text(json.dumps({"ky": done}))
+print(f"{len(done)} of {len(job['pending']) + len(job['prune'])} units done")
+PY
+  python3 scripts/i18n-sync.py manifest --locales ky --done-file "$run/done.json" || { summary+=("Omarchy: manifest update failed"); return 1; }
+  I18N_STRUCTURAL=1 bash test/shell.d/i18n-test.sh >"$run/i18n-test.log" 2>&1 || { summary+=("Omarchy: i18n test fails, see $run/i18n-test.log"); return 1; }
+
+  local left
+  left=$(python3 scripts/i18n-sync.py pending --locale ky | jq '.jobs.ky.count // 0')
+  commit_branch ky-sync/desktop "Bring Kyrgyz translations up to date with quattro" \
+    default/i18n/ky manual/ky default/i18n/translation-manifest.json || { summary+=("Omarchy: nothing to commit"); return 1; }
+  summary+=("Omarchy: $((count - left)) of $count units on ky-sync/desktop")
+}
+
+sync_site() {
+  local repo=$PROJECTS/omarchy-site dir=$KY_SYNC_STATE/worktrees/omarchy-site run=$KY_SYNC_STATE/runs/$stamp-site
+  local upstream=origin/master site_jobs news_jobs count
+  say "site: fetching omacom/omarchy-site"
+  git -C "$repo" fetch -q origin master || { summary+=("Site: fetch failed"); return 1; }
+  fresh_worktree "$repo" "$dir" "$upstream" || { summary+=("Site: worktree failed"); return 1; }
+  cd "$dir" || return 1
+  [[ -e node_modules ]] || ln -s "$repo/node_modules" node_modules
+
+  if git show "$upstream:src/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
+    say "site: Kyrgyz is upstream"
+  elif ! merge_pr_branch add-kyrgyz; then
+    summary+=("Site: add-kyrgyz needs a hand rebase onto master")
+    return 1
+  fi
+
+  mkdir -p "$run"
+  site_jobs=$(node scripts/check-translations.mjs --pending-site ky) || { summary+=("Site: pending failed"); return 1; }
+  news_jobs=$(node scripts/check-translations.mjs --pending-news ky) || { summary+=("Site: pending failed"); return 1; }
+  local site_count news_count
+  site_count=$(jq length <<<"$site_jobs")
+  news_count=$(jq length <<<"$news_jobs")
+  say "site: $site_count messages/blocks and $news_count news articles pending"
+  count=$((site_count + news_count))
+  if (( count == 0 )); then
+    return 0
+  fi
+  if (( DRY_RUN )); then
+    summary+=("Site: $site_count strings and $news_count articles pending (dry run)")
+    return 0
+  fi
+
+  # News articles are long; a few a day keeps Codex within its limits.
+  local news_now
+  news_now=$(jq -c --argjson n "$NEWS_PER_RUN" '.[:$n]' <<<"$news_jobs")
+  {
+    cat "$KY_SYNC/prompts/site.md" "$KY_SYNC/prompts/style.md"
+    printf '\nSite jobs:\n```json\n%s\n```\n\nNews jobs:\n```json\n%s\n```\n' "$site_jobs" "$news_now"
+  } >"$run/prompt.md"
+  run_codex "$dir" "$run/prompt.md" "$run/report.md"
+  case $? in
+    0) ;;
+    3) summary+=("Site: Codex is out of credits"); return 1 ;;
+    *) summary+=("Site: Codex failed, see $run/report.md.log"); return 1 ;;
+  esac
+  only_paths src/i18n/messages/ky.json src/i18n/ky/ || { summary+=("Site: Codex edited outside Kyrgyz, nothing committed"); return 1; }
+  node scripts/check-translations.mjs ky >"$run/check.log" 2>&1 || { summary+=("Site: translation check fails, see $run/check.log"); return 1; }
+
+  local left
+  left=$(( $(node scripts/check-translations.mjs --pending-site ky | jq length) + $(node scripts/check-translations.mjs --pending-news ky | jq length) ))
+  commit_branch ky-sync/site "Bring the Kyrgyz edition up to date with master" \
+    src/i18n/messages/ky.json src/i18n/ky || { summary+=("Site: nothing to commit"); return 1; }
+  summary+=("Site: $((count - left)) of $count done on ky-sync/site, $left left")
+}
+
+say "ky-sync start (${targets[*]})"
+for target in "${targets[@]}"; do
+  "sync_$target" || failed=1
+done
+say "ky-sync done"
+
+if (( ${#summary[@]} )); then
+  printf '%s\n' "${summary[@]}"
+  notify "Kyrgyz sync" "$(printf '%s\n' "${summary[@]}")"
+  if [[ -n $KY_SYNC_OUT ]]; then
+    printf -- '- %s\n' "${summary[@]}" >>"$KY_SYNC_OUT/summary.md"
+  fi
+fi
+exit $failed
