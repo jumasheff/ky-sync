@@ -13,7 +13,6 @@ Rules:
 - Edit only default/i18n/ky/ and manual/ky/. Do not touch the manifest, English, code, or any other language; the caller updates the manifest.
 - Keep each catalog's existing formatting (2-space indent, key order as in English, trailing newline). Placeholders (%1, %2, …) must match the English.
 - When done, run `python3 scripts/i18n-sync.py pending --locale ky` only to look; it will still list the units until the caller records them. Run `bash test/shell.d/i18n-test.sh` and fix any Kyrgyz failure it reports.
-- Do not run git commands that write.
-
+- 
 End with: the units you did, any you skipped and why, and any strings you were unsure about.
 

@@ -10,7 +10,6 @@ The jobs below come from `node scripts/check-translations.mjs --pending-site ky`
 Rules:
 - Edit only src/i18n/messages/ky.json and src/i18n/ky/. Keep the files' existing formatting and key order conventions.
 - When done, `node scripts/check-translations.mjs ky` must pass, and `--pending-site ky` / `--pending-news ky` must no longer list the jobs you did.
-- Do not run git commands that write, and do not run npm install.
 
 End with: the jobs you did, any you skipped and why, and any strings you were unsure about.
 

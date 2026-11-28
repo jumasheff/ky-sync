@@ -1,6 +1,6 @@
 #!/bin/bash
 # Daily Kyrgyz sync: finds what Omarchy and omarchy.org changed in English
-# since Kyrgyz was last translated, has Codex translate it, and leaves the
+# since Kyrgyz was last translated, has Claude translate it, and leaves the
 # result on a branch (ky-sync/desktop, ky-sync/site). Nothing reaches a pull
 # request here: each branch is reviewed by hand first.
 #
@@ -95,19 +95,23 @@ PY
   return 1
 }
 
-run_codex() {
-  local dir=$1 prompt=$2 report=$3
+# Claude edits the checkout with file tools only; the one shell commands it
+# may run are the checks the prompts name. Authentication comes from the
+# environment (CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY) or a local login.
+run_agent() {
+  local dir=$1 prompt=$2 report=$3 checks=$4
   (
     cd "$dir" &&
-      codex exec -c sandbox_mode='"workspace-write"' -c approval_policy='"never"' \
-        -c 'sandbox_workspace_write.writable_roots=["/tmp"]' \
-        -o "$report" - <"$prompt"
-  ) >"$report.log" 2>&1
+      claude -p --permission-mode acceptEdits --output-format text \
+        --allowedTools "Read,Edit,Write,Glob,Grep,$checks" \
+        --disallowedTools "WebFetch,WebSearch,Task" \
+        <"$prompt" >"$report"
+  ) 2>"$report.log"
   local status=$?
-  # The log holds whatever Codex read, catalogs included, so only a failed
-  # run's last lines say whether it ran out.
-  if (( status != 0 )) && tail -n 20 "$report.log" | grep -qiE 'out of credits|usage limit|rate limit'; then
-    say "codex hit its usage limit"
+  # Only a failed run's own message says whether it ran out; the report
+  # quotes catalogs, which mention limits too.
+  if (( status != 0 )) && cat "$report.log" "$report" | tail -n 5 | grep -qiE 'usage limit|rate limit|credit balance'; then
+    say "Claude hit its usage limit"
     return 3
   fi
   return $status
@@ -135,7 +139,7 @@ only_paths() {
       [[ $path == "$prefix"* ]] && ok=1
     done
     if (( ! ok )); then
-      say "codex changed a file outside Kyrgyz: $path"
+      say "Claude changed a file outside Kyrgyz: $path"
       return 1
     fi
   done < <(git status --porcelain --untracked-files=all | cut -c4-)
@@ -175,15 +179,15 @@ sync_desktop() {
     jq '.jobs.ky | {pending, prune}' <<<"$pending"
     printf '```\n'
   } >"$run/prompt.md"
-  run_codex "$dir" "$run/prompt.md" "$run/report.md"
+  run_agent "$dir" "$run/prompt.md" "$run/report.md" "Bash(python3 scripts/i18n-sync.py pending:*),Bash(bash test/shell.d/i18n-test.sh)"
   case $? in
     0) ;;
-    3) summary+=("Omarchy: Codex is out of credits, $count units still pending"); return 1 ;;
-    *) summary+=("Omarchy: Codex failed, see $run/report.md.log"); return 1 ;;
+    3) summary+=("Omarchy: Claude hit its usage limit, $count units still pending"); return 1 ;;
+    *) summary+=("Omarchy: Claude failed, see $run/report.md.log"); return 1 ;;
   esac
-  only_paths default/i18n/ky/ manual/ky/ || { summary+=("Omarchy: Codex edited outside Kyrgyz, nothing committed"); return 1; }
+  only_paths default/i18n/ky/ manual/ky/ || { summary+=("Omarchy: Claude edited outside Kyrgyz, nothing committed"); return 1; }
 
-  # Record what Codex produced: every pending unit now present, every pruned
+  # Record what Claude produced: every pending unit now present, every pruned
   # unit now gone.
   python3 - "$run/pending.json" "$run/done.json" <<'PY' || { summary+=("Omarchy: could not record the translations"); return 1; }
 import importlib.util, json, sys
@@ -238,20 +242,20 @@ sync_site() {
     return 0
   fi
 
-  # News articles are long; a few a day keeps Codex within its limits.
+  # News articles are long; a few a day keeps Claude within its limits.
   local news_now
   news_now=$(jq -c --argjson n "$NEWS_PER_RUN" '.[:$n]' <<<"$news_jobs")
   {
     cat "$KY_SYNC/prompts/site.md" "$KY_SYNC/prompts/style.md"
     printf '\nSite jobs:\n```json\n%s\n```\n\nNews jobs:\n```json\n%s\n```\n' "$site_jobs" "$news_now"
   } >"$run/prompt.md"
-  run_codex "$dir" "$run/prompt.md" "$run/report.md"
+  run_agent "$dir" "$run/prompt.md" "$run/report.md" "Bash(node scripts/check-translations.mjs:*)"
   case $? in
     0) ;;
-    3) summary+=("Site: Codex is out of credits"); return 1 ;;
-    *) summary+=("Site: Codex failed, see $run/report.md.log"); return 1 ;;
+    3) summary+=("Site: Claude hit its usage limit"); return 1 ;;
+    *) summary+=("Site: Claude failed, see $run/report.md.log"); return 1 ;;
   esac
-  only_paths src/i18n/messages/ky.json src/i18n/ky/ || { summary+=("Site: Codex edited outside Kyrgyz, nothing committed"); return 1; }
+  only_paths src/i18n/messages/ky.json src/i18n/ky/ || { summary+=("Site: Claude edited outside Kyrgyz, nothing committed"); return 1; }
   node scripts/check-translations.mjs ky >"$run/check.log" 2>&1 || { summary+=("Site: translation check fails, see $run/check.log"); return 1; }
 
   local left
