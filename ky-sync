@@ -69,30 +69,88 @@ fresh_worktree() {
   fi
 }
 
-# Merges the open PR branch into upstream's tip. Conflicts in the desktop's
-# translation manifest are resolved by taking upstream's and putting the PR's
-# Kyrgyz section back; any other conflict stops the run for a hand rebase.
-merge_pr_branch() {
-  local branch=$1 manifest=default/i18n/translation-manifest.json conflicts
-  if git -c commit.gpgsign=false merge -q --no-edit --no-ff "$branch" >/dev/null 2>&1; then
+# Brings the open PR branch up to date the way a hand update would: checks out
+# the PR branch and merges upstream into it. A clean merge stays local; the
+# translations build on it. A conflicted one is resolved (the desktop manifest
+# by script, anything else by Claude), checked with $check, and offered for
+# pushing to the PR branch, which GitHub shows as conflicted until then.
+# Returns 1 when the conflict is left for a person.
+update_pr_branch() {
+  local pr_ref=$1 upstream=$2 check=$3 run=$4 label=$5
+  local manifest=default/i18n/translation-manifest.json conflicts left
+  merge_note=""
+  git checkout -q -f --detach "$pr_ref" || return 1
+  if git -c commit.gpgsign=false merge -q --no-edit -m "Merge remote-tracking branch '$upstream' into add-kyrgyz" "$upstream" >/dev/null 2>&1; then
     return 0
   fi
   conflicts=$(git diff --name-only --diff-filter=U)
-  if [[ $conflicts == "$manifest" ]]; then
-    python3 - "$branch" "$manifest" <<'PY' || return 1
+  say "$label: merging $upstream into add-kyrgyz conflicts in: $(echo $conflicts)"
+  mkdir -p "$run"
+
+  # The manifest only conflicts because both sides add hashes: take upstream's
+  # and put the PR's Kyrgyz section back.
+  if grep -qx "$manifest" <<<"$conflicts"; then
+    python3 - "$manifest" <<'PY' || { git merge --abort; return 1; }
 import json, subprocess, sys
-branch, path = sys.argv[1:]
-ours = json.loads(subprocess.check_output(["git", "show", f":2:{path}"]))
-theirs = json.loads(subprocess.check_output(["git", "show", f"{branch}:{path}"]))
-ours["ky"] = theirs["ky"]
+path = sys.argv[1]
+upstream = json.loads(subprocess.check_output(["git", "show", f":3:{path}"]))
+branch = json.loads(subprocess.check_output(["git", "show", f":2:{path}"]))
+upstream["ky"] = branch["ky"]
 with open(path, "w", encoding="utf-8") as out:
-    out.write(json.dumps(ours, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    out.write(json.dumps(upstream, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 PY
-    git add "$manifest" && git -c commit.gpgsign=false commit -q --no-edit && return 0
+    git add "$manifest"
   fi
-  say "merge of $branch into upstream conflicts in: $(echo $conflicts)"
-  git merge --abort >/dev/null 2>&1
-  return 1
+
+  left=$(git diff --name-only --diff-filter=U)
+  if [[ -n $left ]]; then
+    if (( DRY_RUN )); then
+      git merge --abort
+      return 1
+    fi
+    {
+      cat "$KY_SYNC/prompts/conflicts.md" "$KY_SYNC/prompts/style.md"
+      printf '\nConflicted files:\n'
+      printf -- '- %s\n' $left
+    } >"$run/conflicts-prompt.md"
+    if ! run_agent "$PWD" "$run/conflicts-prompt.md" "$run/conflicts-report.md" "Bash(git diff:*),Bash(git log:*),Bash(git show:*)"; then
+      git merge --abort
+      return 1
+    fi
+    # Claude may touch only the conflicted files, and must leave no markers.
+    local changed
+    changed=$( { git diff --name-only; git ls-files --others --exclude-standard; } | sort -u)
+    if [[ -n $(comm -23 <(printf '%s\n' "$changed") <(printf '%s\n' "$left" | sort -u)) ]] ||
+      grep -lE '^(<<<<<<<|>>>>>>>)( |$)' $left >/dev/null; then
+      say "$label: Claude left markers or edited other files"
+      git merge --abort
+      return 1
+    fi
+    git add -- $left
+  fi
+
+  git -c commit.gpgsign=false commit -q --no-edit || { git merge --abort; return 1; }
+  if ! bash -c "$check" >"$run/merge-check.log" 2>&1; then
+    say "$label: the resolved merge fails its check, see $run/merge-check.log"
+    return 1
+  fi
+  merge_note="merged $upstream into add-kyrgyz, resolving $(echo $conflicts)"
+  if [[ -n $KY_SYNC_OUT ]]; then
+    printf '%s %s %s\n' "$(git rev-parse --path-format=absolute --git-common-dir)" add-kyrgyz "$(git rev-parse HEAD)" >>"$KY_SYNC_OUT/branches.txt"
+  else
+    merge_note+=" (not pushed: push $(git rev-parse --short HEAD) to add-kyrgyz by hand)"
+  fi
+}
+
+# The PR branch to build on: the fork's when this clone has a "fork" remote (a
+# laptop), else the local add-kyrgyz the workflow fetched.
+pr_branch_ref() {
+  local repo=$1
+  if git -C "$repo" remote | grep -qx fork; then
+    git -C "$repo" fetch -q fork add-kyrgyz && echo fork/add-kyrgyz
+  else
+    echo add-kyrgyz
+  fi
 }
 
 # Claude edits the checkout with file tools only; the one shell commands it
@@ -155,10 +213,11 @@ sync_desktop() {
 
   if git show "$upstream:default/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
     say "desktop: Kyrgyz is upstream"
-  elif ! merge_pr_branch add-kyrgyz; then
-    summary+=("Omarchy: add-kyrgyz needs a hand rebase onto quattro")
+  elif ! update_pr_branch "$(pr_branch_ref "$repo")" "$upstream" "I18N_STRUCTURAL=1 bash test/shell.d/i18n-test.sh" "$run" desktop; then
+    summary+=("Omarchy: add-kyrgyz conflicts with quattro and needs a hand merge")
     return 1
   fi
+  [[ -n $merge_note ]] && summary+=("Omarchy: $merge_note")
 
   mkdir -p "$run"
   pending=$(python3 scripts/i18n-sync.py pending --locale ky) || { summary+=("Omarchy: pending failed"); return 1; }
@@ -221,10 +280,11 @@ sync_site() {
 
   if git show "$upstream:src/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
     say "site: Kyrgyz is upstream"
-  elif ! merge_pr_branch add-kyrgyz; then
-    summary+=("Site: add-kyrgyz needs a hand rebase onto master")
+  elif ! update_pr_branch "$(pr_branch_ref "$repo")" "$upstream" "node scripts/check-translations.mjs ky" "$run" site; then
+    summary+=("Site: add-kyrgyz conflicts with master and needs a hand merge")
     return 1
   fi
+  [[ -n $merge_note ]] && summary+=("Site: $merge_note")
 
   mkdir -p "$run"
   site_jobs=$(node scripts/check-translations.mjs --pending-site ky) || { summary+=("Site: pending failed"); return 1; }

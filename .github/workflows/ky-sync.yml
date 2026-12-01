@@ -2,8 +2,10 @@ name: Kyrgyz sync
 
 # Every morning, translates what Omarchy and omarchy.org changed in English
 # into Kyrgyz with Claude Code, pushes the result to the forks as ky-sync/desktop and
-# ky-sync/site, and reports in the "Kyrgyz sync" issue. Nothing reaches the
-# upstream pull requests from here; each branch is reviewed by hand first.
+# ky-sync/site, and reports in the "Kyrgyz sync" issue. Translations wait on
+# those branches for review. When upstream conflicts with a Kyrgyz PR branch,
+# the resolved and checked merge is pushed to that branch, so the PR stays
+# mergeable.
 #
 # Secrets: CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`, a Claude
 # subscription) or ANTHROPIC_API_KEY, and KY_SYNC_PUSH_TOKEN, a fine-grained
@@ -84,7 +86,11 @@ jobs:
           [[ -s $KY_SYNC_OUT/branches.txt ]] || exit 0
           while read -r git_dir branch commit; do
             repo=$(basename "$(dirname "$git_dir")")
-            git --git-dir="$git_dir" push --quiet --force \
+            # The review branches are rebuilt every run; the PR branch only
+            # ever moves forward, by a resolved merge on top of it.
+            force=--force
+            [[ $branch == "add-kyrgyz" ]] && force=
+            git --git-dir="$git_dir" push --quiet $force \
               "https://x-access-token:$TOKEN@github.com/jumasheff/$repo" "$commit:refs/heads/$branch"
             echo "- [$repo $branch](https://github.com/jumasheff/$repo/commit/$commit)" >>"$KY_SYNC_OUT/links.md"
           done <"$KY_SYNC_OUT/branches.txt"
