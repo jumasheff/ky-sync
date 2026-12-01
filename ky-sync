@@ -114,6 +114,7 @@ PY
       printf -- '- %s\n' $left
     } >"$run/conflicts-prompt.md"
     if ! run_agent "$PWD" "$run/conflicts-prompt.md" "$run/conflicts-report.md" "Bash(git diff:*),Bash(git log:*),Bash(git show:*)"; then
+      merge_note="Claude failed: $(agent_error "$run/conflicts-report.md")"
       git merge --abort
       return 1
     fi
@@ -123,6 +124,7 @@ PY
     if [[ -n $(comm -23 <(printf '%s\n' "$changed") <(printf '%s\n' "$left" | sort -u)) ]] ||
       grep -lE '^(<<<<<<<|>>>>>>>)( |$)' $left >/dev/null; then
       say "$label: Claude left markers or edited other files"
+      merge_note="Claude left conflict markers or edited other files"
       git merge --abort
       return 1
     fi
@@ -132,6 +134,7 @@ PY
   git -c commit.gpgsign=false commit -q --no-edit || { git merge --abort; return 1; }
   if ! bash -c "$check" >"$run/merge-check.log" 2>&1; then
     say "$label: the resolved merge fails its check, see $run/merge-check.log"
+    merge_note="the resolved merge fails its check"
     return 1
   fi
   merge_note="merged $upstream into add-kyrgyz, resolving $(echo $conflicts)"
@@ -151,6 +154,11 @@ pr_branch_ref() {
   else
     echo add-kyrgyz
   fi
+}
+
+# Claude's own last words when a run fails, such as "Invalid API key".
+agent_error() {
+  cat "$1" "$1.log" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-200
 }
 
 # Claude edits the checkout with file tools only; the one shell commands it
@@ -210,11 +218,12 @@ sync_desktop() {
   git -C "$repo" fetch -q origin quattro || { summary+=("Omarchy: fetch failed"); return 1; }
   fresh_worktree "$repo" "$dir" "$upstream" || { summary+=("Omarchy: worktree failed"); return 1; }
   cd "$dir" || return 1
+  merge_note=""
 
   if git show "$upstream:default/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
     say "desktop: Kyrgyz is upstream"
   elif ! update_pr_branch "$(pr_branch_ref "$repo")" "$upstream" "I18N_STRUCTURAL=1 bash test/shell.d/i18n-test.sh" "$run" desktop; then
-    summary+=("Omarchy: add-kyrgyz conflicts with quattro and needs a hand merge")
+    summary+=("Omarchy: add-kyrgyz conflicts with quattro and needs a hand merge${merge_note:+ ($merge_note)}")
     return 1
   fi
   [[ -n $merge_note ]] && summary+=("Omarchy: $merge_note")
@@ -242,7 +251,7 @@ sync_desktop() {
   case $? in
     0) ;;
     3) summary+=("Omarchy: Claude hit its usage limit, $count units still pending"); return 1 ;;
-    *) summary+=("Omarchy: Claude failed, see $run/report.md.log"); return 1 ;;
+    *) summary+=("Omarchy: Claude failed: $(agent_error "$run/report.md")"); return 1 ;;
   esac
   only_paths default/i18n/ky/ manual/ky/ || { summary+=("Omarchy: Claude edited outside Kyrgyz, nothing committed"); return 1; }
 
@@ -276,12 +285,13 @@ sync_site() {
   git -C "$repo" fetch -q origin master || { summary+=("Site: fetch failed"); return 1; }
   fresh_worktree "$repo" "$dir" "$upstream" || { summary+=("Site: worktree failed"); return 1; }
   cd "$dir" || return 1
+  merge_note=""
   [[ -e node_modules ]] || ln -s "$repo/node_modules" node_modules
 
   if git show "$upstream:src/i18n/locales.json" | jq -e 'has("ky")' >/dev/null; then
     say "site: Kyrgyz is upstream"
   elif ! update_pr_branch "$(pr_branch_ref "$repo")" "$upstream" "node scripts/check-translations.mjs ky" "$run" site; then
-    summary+=("Site: add-kyrgyz conflicts with master and needs a hand merge")
+    summary+=("Site: add-kyrgyz conflicts with master and needs a hand merge${merge_note:+ ($merge_note)}")
     return 1
   fi
   [[ -n $merge_note ]] && summary+=("Site: $merge_note")
@@ -313,7 +323,7 @@ sync_site() {
   case $? in
     0) ;;
     3) summary+=("Site: Claude hit its usage limit"); return 1 ;;
-    *) summary+=("Site: Claude failed, see $run/report.md.log"); return 1 ;;
+    *) summary+=("Site: Claude failed: $(agent_error "$run/report.md")"); return 1 ;;
   esac
   only_paths src/i18n/messages/ky.json src/i18n/ky/ || { summary+=("Site: Claude edited outside Kyrgyz, nothing committed"); return 1; }
   node scripts/check-translations.mjs ky >"$run/check.log" 2>&1 || { summary+=("Site: translation check fails, see $run/check.log"); return 1; }

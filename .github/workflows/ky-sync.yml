@@ -126,6 +126,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ky-sync-${{ github.run_id }}
-          path: ${{ github.workspace }}/state
+          path: |
+            ${{ github.workspace }}/state/runs
+            ${{ github.workspace }}/state/logs
           retention-days: 14
           if-no-files-found: ignore
