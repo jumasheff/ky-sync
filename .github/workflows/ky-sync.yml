@@ -79,6 +79,7 @@ jobs:
           ky-sync/ky-sync "${args[@]}"
 
       - name: Push the branches to the forks
+        id: push
         if: ${{ !cancelled() }}
         env:
           TOKEN: ${{ secrets.KY_SYNC_PUSH_TOKEN }}
@@ -100,12 +101,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           OUTCOME: ${{ steps.sync.outcome }}
+          PUSH_OUTCOME: ${{ steps.push.outcome }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           body=$KY_SYNC_OUT/comment.md
           : >"$body"
           [[ -f $KY_SYNC_OUT/summary.md ]] && cat "$KY_SYNC_OUT/summary.md" >>"$body"
           [[ -f $KY_SYNC_OUT/links.md ]] && { echo; echo 'To review:'; cat "$KY_SYNC_OUT/links.md"; } >>"$body"
+          if [[ $PUSH_OUTCOME == "failure" ]]; then
+            printf '\nPushing to the forks failed, so nothing above reached them; check KY_SYNC_PUSH_TOKEN.\n' >>"$body"
+          fi
           if [[ $OUTCOME != "success" ]]; then
             printf '\nThe run did not finish cleanly: %s\n' "$RUN_URL" >>"$body"
           fi
